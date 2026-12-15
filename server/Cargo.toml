@@ -3,12 +3,8 @@ name = "location-mqtt-broker"
 version = "1.0.0"
 edition = "2021"
 
-# TLS via rustls (ring provider). Builds to a single binary with
-# `cargo build --release`.
-
-[dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2"
+# Standalone: no external crates. Builds to a single static-ish binary
+# with `cargo build --release` (or plain `rustc -O src/main.rs`).
 
 [profile.release]
 opt-level = 3
