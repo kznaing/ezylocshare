@@ -1,8 +1,8 @@
 //! location-mqtt-broker — a small standalone MQTT 3.1.1 broker in pure Rust.
 //!
 //! Event-driven: a single thread runs an epoll loop over non-blocking
-//! sockets (Linux epoll via FFI, still zero crates), so thousands of
-//! mostly-idle connections cost a little memory each and no threads.
+//! sockets (Linux epoll via FFI), so thousands of mostly-idle
+//! connections cost a little memory each and no threads.
 //!
 //! Supported: CONNECT/CONNACK (with Last Will), SUBSCRIBE/SUBACK,
 //! UNSUBSCRIBE/UNSUBACK, PUBLISH QoS 0/1 (QoS 2 accepted, forwarded once),
@@ -10,16 +10,21 @@
 //! keep-alive enforcement, duplicate client-id takeover.
 //!
 //! Usage: location-mqtt-broker [--bind 0.0.0.0] [--port 18883]
-//!        MQTT_PORT / MQTT_BIND environment variables also work.
+//!          [--tls-port 8883 --tls-cert cert.pem --tls-key key.pem]
+//!        MQTT_PORT / MQTT_BIND / MQTT_TLS_PORT / MQTT_TLS_CERT /
+//!        MQTT_TLS_KEY environment variables also work. The plain and
+//!        TLS listeners run side by side; omit --tls-* for plain only.
 //!
-//! NOTE: plain TCP, no TLS and no auth. Anyone who can reach the port can
-//! publish/subscribe. The app encrypts payloads end-to-end (AES-256-GCM),
-//! so the broker only ever sees ciphertext and metadata.
+//! NOTE: no auth. Anyone who can reach a port can publish/subscribe.
+//! The app encrypts payloads end-to-end (AES-256-GCM), so the broker
+//! only ever sees ciphertext and metadata; TLS additionally hides the
+//! metadata from the network path.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_PACKET: usize = 1_048_576; // 1 MiB
@@ -216,6 +221,7 @@ struct Will {
 
 struct Client {
     stream: TcpStream,
+    tls: Option<Box<rustls::ServerConnection>>,
     inbuf: Vec<u8>,
     outbuf: Vec<u8>,
     client_id: Option<String>,
@@ -230,6 +236,72 @@ struct Client {
 impl Client {
     fn queue(&mut self, packet: Vec<u8>) {
         self.outbuf.extend_from_slice(&packet);
+    }
+
+    /// Read decrypted/plain bytes. Ok(0) = peer closed.
+    fn read_plain(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut self.tls {
+            None => self.stream.read(buf),
+            Some(conn) => {
+                // Drain any already-decrypted plaintext first.
+                match conn.reader().read(buf) {
+                    Ok(n) if n > 0 => return Ok(n),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                match conn.read_tls(&mut self.stream) {
+                    Ok(0) => return Ok(0),
+                    Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
+                conn.process_new_packets()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                match conn.reader().read(buf) {
+                    Ok(n) => Ok(n),
+                    // Handshake bytes consumed, no plaintext yet: report
+                    // WouldBlock so the caller waits for more (the
+                    // handshake reply is flushed via wants_write).
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        Err(io::Error::new(io::ErrorKind::WouldBlock, "tls handshake"))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    /// Flush queued plaintext; returns Err on fatal write errors.
+    fn write_plain(&mut self) -> io::Result<()> {
+        match &mut self.tls {
+            None => {
+                if !self.outbuf.is_empty() {
+                    let n = self.stream.write(&self.outbuf)?;
+                    self.outbuf.drain(..n);
+                }
+                Ok(())
+            }
+            Some(conn) => {
+                if !self.outbuf.is_empty() {
+                    let n = conn.writer().write(&self.outbuf)?;
+                    self.outbuf.drain(..n);
+                }
+                while conn.wants_write() {
+                    match conn.write_tls(&mut self.stream) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn wants_write(&self) -> bool {
+        !self.outbuf.is_empty()
+            || self.tls.as_ref().map_or(false, |c| c.wants_write())
     }
 }
 
@@ -290,6 +362,10 @@ impl Broker {
                 if let Some(will) = client.will.take() {
                     self.route_publish(&will.topic, &will.payload, will.qos, will.retain);
                 }
+            }
+            if let Some(conn) = &mut client.tls {
+                conn.send_close_notify();
+                let _ = conn.write_tls(&mut client.stream);
             }
             let _ = client.stream.shutdown(std::net::Shutdown::Both);
         }
@@ -502,16 +578,14 @@ fn flush_client(broker: &mut Broker, epoll: &Epoll, fd: i32) {
     if let Some(c) = broker.clients.get_mut(&fd) {
         if c.outbuf.len() > MAX_OUTBUF {
             drop_client = true;
-        } else if !c.outbuf.is_empty() {
-            match c.stream.write(&c.outbuf) {
-                Ok(n) => {
-                    c.outbuf.drain(..n);
-                }
+        } else {
+            match c.write_plain() {
+                Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => drop_client = true,
             }
         }
-        let want_write = !c.outbuf.is_empty();
+        let want_write = c.wants_write();
         if want_write != c.want_write && !drop_client {
             c.want_write = want_write;
             epoll.modify(fd, EPOLLIN | if want_write { EPOLLOUT } else { 0 });
@@ -529,6 +603,12 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(18883);
+    let mut tls_port: u16 = std::env::var("MQTT_TLS_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8883);
+    let mut tls_cert = std::env::var("MQTT_TLS_CERT").ok();
+    let mut tls_key = std::env::var("MQTT_TLS_KEY").ok();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -540,9 +620,61 @@ fn main() {
                 port = args[i + 1].parse().unwrap_or(port);
                 i += 2;
             }
+            "--tls-port" if i + 1 < args.len() => {
+                tls_port = args[i + 1].parse().unwrap_or(tls_port);
+                i += 2;
+            }
+            "--tls-cert" if i + 1 < args.len() => {
+                tls_cert = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--tls-key" if i + 1 < args.len() => {
+                tls_key = Some(args[i + 1].clone());
+                i += 2;
+            }
             _ => i += 1,
         }
     }
+
+    let tls_config: Option<Arc<rustls::ServerConfig>> = match (&tls_cert, &tls_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let cert_file = std::fs::File::open(cert_path).unwrap_or_else(|e| {
+                eprintln!("cannot open TLS cert {}: {}", cert_path, e);
+                std::process::exit(1);
+            });
+            let mut cert_reader = io::BufReader::new(cert_file);
+            let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|e| {
+                    eprintln!("cannot parse TLS cert {}: {}", cert_path, e);
+                    std::process::exit(1);
+                });
+            let key_file = std::fs::File::open(key_path).unwrap_or_else(|e| {
+                eprintln!("cannot open TLS key {}: {}", key_path, e);
+                std::process::exit(1);
+            });
+            let mut key_reader = io::BufReader::new(key_file);
+            let key = rustls_pemfile::private_key(&mut key_reader)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    eprintln!("cannot parse TLS key {}", key_path);
+                    std::process::exit(1);
+                });
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap_or_else(|e| {
+                    eprintln!("TLS config error: {}", e);
+                    std::process::exit(1);
+                });
+            Some(Arc::new(config))
+        }
+        _ => None,
+    };
 
     let listener = TcpListener::bind((bind.as_str(), port)).unwrap_or_else(|e| {
         eprintln!("cannot bind {}:{}: {}", bind, port, e);
@@ -552,30 +684,69 @@ fn main() {
     let listener_fd = listener.as_raw_fd();
     set_nonblocking(listener_fd);
 
+    let tls_listener = tls_config.as_ref().map(|_| {
+        let l = TcpListener::bind((bind.as_str(), tls_port)).unwrap_or_else(|e| {
+            eprintln!("cannot bind TLS {}:{}: {}", bind, tls_port, e);
+            std::process::exit(1);
+        });
+        l.set_nonblocking(true).expect("nonblocking TLS listener");
+        l
+    });
+    let tls_listener_fd = tls_listener.as_ref().map(|l| l.as_raw_fd());
+
     let epoll = Epoll::new().expect("epoll_create1");
     epoll.add(listener_fd, EPOLLIN);
+    if let Some(fd) = tls_listener_fd {
+        set_nonblocking(fd);
+        epoll.add(fd, EPOLLIN);
+    }
     let mut broker = Broker::default();
     log(&format!(
         "location-mqtt-broker (event-driven) listening on {}:{} (max {} clients)",
         bind, port, MAX_CLIENTS
     ));
+    if tls_config.is_some() {
+        log(&format!(
+            "TLS listening on {}:{} (cert {})",
+            bind,
+            tls_port,
+            tls_cert.as_deref().unwrap_or("")
+        ));
+    }
 
     loop {
         let events = epoll.wait(1000);
         for event in events {
             let fd = event.data as i32;
-            if fd == listener_fd {
+            if fd == listener_fd || Some(fd) == tls_listener_fd {
+                let is_tls = Some(fd) == tls_listener_fd;
+                let accept_listener = if is_tls {
+                    tls_listener.as_ref().unwrap()
+                } else {
+                    &listener
+                };
                 loop {
-                    match listener.accept() {
+                    match accept_listener.accept() {
                         Ok((stream, _peer)) => {
                             let _ = stream.set_nodelay(true);
                             let cfd = stream.as_raw_fd();
                             set_nonblocking(cfd);
                             epoll.add(cfd, EPOLLIN);
+                            let tls = if is_tls {
+                                match rustls::ServerConnection::new(
+                                    tls_config.clone().unwrap(),
+                                ) {
+                                    Ok(conn) => Some(Box::new(conn)),
+                                    Err(_) => continue,
+                                }
+                            } else {
+                                None
+                            };
                             broker.clients.insert(
                                 cfd,
                                 Client {
                                     stream,
+                                    tls,
                                     inbuf: Vec::new(),
                                     outbuf: Vec::new(),
                                     client_id: None,
@@ -604,7 +775,7 @@ fn main() {
                 let mut buf = [0u8; 16384];
                 loop {
                     let read_result = match broker.clients.get_mut(&fd) {
-                        Some(c) => c.stream.read(&mut buf),
+                        Some(c) => c.read_plain(&mut buf),
                         None => break,
                     };
                     match read_result {
@@ -662,10 +833,7 @@ fn main() {
 
             if let Some(graceful) = close {
                 if let Some(c) = broker.clients.get_mut(&fd) {
-                    if !c.outbuf.is_empty() {
-                        let data = std::mem::take(&mut c.outbuf);
-                        let _ = c.stream.write_all(&data);
-                    }
+                    let _ = c.write_plain();
                 }
                 broker.disconnect(&epoll, fd, graceful);
                 continue;
@@ -677,7 +845,7 @@ fn main() {
         let fds: Vec<i32> = broker
             .clients
             .iter()
-            .filter(|(_, c)| !c.outbuf.is_empty())
+            .filter(|(_, c)| c.wants_write())
             .map(|(fd, _)| *fd)
             .collect();
         for fd in fds {
