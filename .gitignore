@@ -1,0 +1,10 @@
+signing/
+app/build/
+build/
+.gradle/
+local.properties
+server/target/
+__pycache__/
+*.jks
+*.keystore
+keystore.properties
