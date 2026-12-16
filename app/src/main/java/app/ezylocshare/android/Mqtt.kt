@@ -1,5 +1,6 @@
 package app.ezylocshare.android
 
+import android.util.Log
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -74,6 +75,7 @@ class MqttClient(
 
     /** Blocking connect; returns true on CONNACK accepted. Starts reader + ping threads. */
     fun connect(keepAliveSec: Int = 60): Boolean {
+        Log.i("EzyLocShare", "MQTT connecting to $host:$port useTls=$useTls clientId=$clientId")
         val raw = Socket()
         raw.tcpNoDelay = true
         raw.connect(InetSocketAddress(host, port), 10_000)
@@ -123,9 +125,11 @@ class MqttClient(
         val connack = ByteArray(len)
         readFully(input, connack)
         if (len < 2 || connack[1].toInt() != 0) {
+            Log.w("EzyLocShare", "MQTT CONNACK rejected len=$len rc=${if (len >= 2) connack[1].toInt() else -1}")
             closeQuietly()
             return false
         }
+        Log.i("EzyLocShare", "MQTT connected to $host:$port")
         // Detect dead half-open connections if no traffic/PINGRESP arrives within ~2x keepAlive.
         s.soTimeout = (keepAliveSec * 2 + 10) * 1000
         connected = true
@@ -214,6 +218,7 @@ class MqttClient(
     }
 
     fun subscribe(filter: String, qos: Int = 1) {
+        Log.d("EzyLocShare", "MQTT SUBSCRIBE $filter qos=$qos")
         val body = ByteArrayOutputStream()
         val pid = nextPacketId()
         body.write((pid shr 8) and 0xFF)
@@ -224,6 +229,7 @@ class MqttClient(
     }
 
     fun publish(topic: String, payload: ByteArray, qos: Int = 1, retain: Boolean = false) {
+        Log.d("EzyLocShare", "MQTT PUBLISH $topic len=${payload.size} qos=$qos retain=$retain")
         val body = ByteArrayOutputStream()
         writeString(body, topic)
         if (qos > 0) {

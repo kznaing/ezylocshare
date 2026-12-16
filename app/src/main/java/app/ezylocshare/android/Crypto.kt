@@ -176,7 +176,7 @@ object Crypto {
             x2 = x3
             z2 = z3
         }
-        val res = x2.multiply(z2.modPow(P_25519.subtract(BigInteger.TWO), P_25519)).mod(P_25519)
+        val res = x2.multiply(z2.modPow(P_25519.subtract(BigInteger.valueOf(2)), P_25519)).mod(P_25519)
         val be = res.toByteArray()
         val out = ByteArray(32)
         val srcStart = (be.size - 32).coerceAtLeast(0)

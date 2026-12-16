@@ -769,9 +769,6 @@ t("They scan this to add you. This code works one time only — " +
 
     private fun pushMembersToMap(force: Boolean = false) {
         if (!mapReady || !::mapView.isInitialized) return
-        val now = System.currentTimeMillis()
-        if (!force && now - lastMapPush < 1000) return
-        lastMapPush = now
         val arr = JSONArray()
         for (m in Engine.members.values) {
             if (m.lat == null || m.lng == null) continue
@@ -787,6 +784,9 @@ t("They scan this to add you. This code works one time only — " +
                 .put("color", "#%06X".format(memberColor(m.id) and 0xFFFFFF)))
         }
         val fit = arr.length() != lastMapMemberCount
+        val now = System.currentTimeMillis()
+        if (!force && !fit && now - lastMapPush < 1000) return
+        lastMapPush = now
         lastMapMemberCount = arr.length()
         mapView.evaluateJavascript("updateMembers(${arr},${fit})", null)
     }
@@ -1091,19 +1091,6 @@ t("EzyLocShare shares your live location always with your " +
                     REQ_ONBOARD_BACKGROUND,
                 )
             }
-            .setNegativeButton(t("Open settings", "ဆက်တင် ဖွင့်ပါ")) { _, _ ->
-                backgroundDialogShowing = false
-                waitingBackgroundSettings = true
-                try {
-                    startActivity(Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:$packageName"),
-                    ))
-                } catch (_: Exception) {
-                    waitingBackgroundSettings = false
-                    mandatoryBackgroundLocation(next)
-                }
-            }
             .show()
     }
 
@@ -1259,35 +1246,42 @@ t("Enter your MQTT broker. QR codes and share links carry the " +
     }
 
     private fun backupDialog() {
-        val items = arrayOf(
-            t("Export backup to file", "အရန်သိမ်းဆည်းမှုကို ဖိုင်သို့ ထုတ်ပါ"),
-            t("Copy backup code", "အရန်ကုဒ် ကူးယူပါ"),
-            t("Restore from file", "ဖိုင်မှ ပြန်လည်ရယူပါ"),
-            t("Restore from pasted code", "ကူးထည့်ထားသော ကုဒ်မှ ပြန်လည်ရယူပါ"),
-        )
-        AlertDialog.Builder(this)
-            .setTitle(t("Backup / Restore", "အရန်သိမ်း / ပြန်လည်ရယူ"))
-            .setMessage(t("Backup contains your identity, keys and people, " +
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(10), dp(20), dp(6))
+        }
+        box.addView(label(
+            t("Backup contains your identity, keys and people, " +
                 "encrypted with a password. Restore it after reinstalling " +
                 "to get everything back without rejoining.",
                 "အရန်သိမ်းဆည်းမှုတွင် သင့် အထောက်အထား၊ သော့များနှင့် လူများ ပါဝင်ပြီး စကားဝှက်ဖြင့် " +
-                "ကုဒ်ဝှက်ထားသည်။ အက်ပ် ပြန်ထည့်ပြီးနောက် ပြန်လည်ရယူလျှင် ပြန်ဝင်စရာမလိုဘဲ အားလုံး ပြန်ရမည်။"))
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> exportPasswordDialog(toFile = true)
-                    1 -> exportPasswordDialog(toFile = false)
-                    2 -> {
-                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                            addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "*/*"
-                        }
-                        startActivityForResult(intent, 7002)
-                    }
-                    3 -> restorePasteDialog()
-                }
+                "ကုဒ်ဝှက်ထားသည်။ အက်ပ် ပြန်ထည့်ပြီးနောက် ပြန်လည်ရယူလျှင် ပြန်ဝင်စရာမလိုဘဲ အားလုံး ပြန်ရမည်။"),
+            13f, dialogDim
+        ).apply { setPadding(0, 0, 0, dp(8)) })
+        lateinit var dialog: AlertDialog
+        fun optionButton(text: String, filled: Boolean = false, onClick: () -> Unit) {
+            val b = actionButton(text, filled)
+            b.setOnClickListener { dialog.dismiss(); onClick() }
+            box.addView(b, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+                .apply { topMargin = dp(8) })
+        }
+        optionButton(t("Export backup to file", "အရန်သိမ်းဆည်းမှုကို ဖိုင်သို့ ထုတ်ပါ"), filled = true) { exportPasswordDialog(toFile = true) }
+        optionButton(t("Copy backup code", "အရန်ကုဒ် ကူးယူပါ")) { exportPasswordDialog(toFile = false) }
+        optionButton(t("Restore from file", "ဖိုင်မှ ပြန်လည်ရယူပါ")) {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
             }
+            startActivityForResult(intent, 7002)
+        }
+        optionButton(t("Restore from pasted code", "ကူးထည့်ထားသော ကုဒ်မှ ပြန်လည်ရယူပါ")) { restorePasteDialog() }
+        dialog = AlertDialog.Builder(this)
+            .setTitle(t("Backup / Restore", "အရန်သိမ်း / ပြန်လည်ရယူ"))
+            .setView(box)
             .setNegativeButton(t("Cancel", "မလုပ်တော့ပါ"), null)
-            .show()
+            .create()
+        dialog.show()
     }
 
     private fun exportPasswordDialog(toFile: Boolean) {
@@ -1622,7 +1616,6 @@ function updateMembers(list,fit){
         safeInitial+'</span></div>'});
   if(markers[m.id]){markers[m.id].setLatLng([m.lat,m.lng]);markers[m.id].setIcon(icon);}
   else{markers[m.id]=L.marker([m.lat,m.lng],{icon:icon}).addTo(map);}
-  markers[m.id].bindPopup('<b>'+safeName+'</b>'+(m.online?'':' (offline)'));
   markers[m.id].bindTooltip(safeName,{permanent:true,direction:'top',
    offset:[0,-36],className:'lbl'});
   if(circles[m.id]){circles[m.id].setLatLng([m.lat,m.lng]);circles[m.id].setRadius(m.acc||0);}
@@ -1648,7 +1641,7 @@ function fitAll(){followId=null;
 }
 function centerOn(lat,lng,id){followId=id||null;map.setView([lat,lng],16);fitted=true;}
 function focusMember(id){
- if(markers[id]){followId=id;map.setView(markers[id].getLatLng(),16);markers[id].openPopup();fitted=true;}
+ if(markers[id]){followId=id;map.setView(markers[id].getLatLng(),16);fitted=true;}
 }
 </script></body></html>
 """.trimIndent()

@@ -15,6 +15,7 @@ import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
@@ -89,12 +90,17 @@ class LocationService : Service(), LocationListener {
             if (fine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 5_000L, 10f, this)
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w("EzyLocShare", "GPS requestLocationUpdates failed: ${e.message}")
+        }
         try {
             if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                 lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5_000L, 10f, this)
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w("EzyLocShare", "NETWORK requestLocationUpdates failed: ${e.message}")
+        }
+        Log.i("EzyLocShare", "LocationService started fine=$fine coarse=$coarse gps=${lm.isProviderEnabled(LocationManager.GPS_PROVIDER)} net=${lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)}")
         // Seed with last known so the circle sees us immediately.
         try {
             val last = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)

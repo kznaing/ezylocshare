@@ -3,6 +3,7 @@ package app.ezylocshare.android
 import android.content.Context
 import android.content.SharedPreferences
 import android.location.Location
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -198,8 +199,8 @@ object Engine {
     @Volatile private var uiActive = false
     @Volatile private var client: MqttClient? = null
     @Volatile private var loopRunning = false
-    private var lastPublishAt = 0L
-    private var lastPublishedLoc: Location? = null
+    @Volatile private var lastPublishAt = 0L
+    @Volatile private var lastPublishedLoc: Location? = null
     private val subscribedDevices = ConcurrentHashMap.newKeySet<String>()
 
     fun init(context: Context) {
@@ -360,6 +361,7 @@ object Engine {
                 connected = true
                 backoffMs = 2_000L
                 statusText = t("Connected", "ချိတ်ဆက်ထားသည်")
+                Log.i("EzyLocShare", "Engine connected memberId=${memberId.take(8)} contacts=${contacts.size} broker=$brokerHost:$brokerPort")
                 c.subscribe("invites/$memberId/+")
                 for (contact in contacts) subscribeDevice(c, contact.id)
                 subscribeDevice(c, memberId)
@@ -376,6 +378,12 @@ object Engine {
                     // person would stay invisible until restart. Re-sending
                     // every 10s replays retained location/presence.
                     if (++ticks % 20 == 0) resubscribeAll()
+                    // Re-publish last known location at least every 15s even
+                    // when stationary/indoors so contacts see fresh updates.
+                    if (sharing && myLocation != null &&
+                        System.currentTimeMillis() - lastPublishAt >= 15_000L) {
+                        publishLastLocation()
+                    }
                 }
                 if (!desiredConnected()) {
                     publishPresence(forceOffline = true)
@@ -383,6 +391,7 @@ object Engine {
                     c.disconnect(graceful = true)
                 }
             } catch (e: Exception) {
+                Log.w("EzyLocShare", "Engine connectionLoop error: ${e.javaClass.simpleName}: ${e.message}")
                 connected = false
                 if (desiredConnected()) {
                     statusText = t("Cannot reach broker — retrying…", "ဆာဗာသို့ မရောက်နိုင်ပါ — ထပ်ကြိုးစားနေသည်…")
@@ -420,14 +429,21 @@ object Engine {
     private fun handleMessage(topic: String, payload: ByteArray) {
         try {
             val text = String(payload, Charsets.UTF_8)
+            Log.d("EzyLocShare", "MQTT RX topic=$topic len=${payload.size}")
             if (topic.startsWith("invites/$memberId/")) {
                 if (text.isBlank()) return
                 var o = JSONObject(text)
                 // Require X25519 encryption on all invite/control messages when we have a keypair.
                 if (o.optString("type") == "kzn-invite-enc") {
                     val priv = invitePrivateKeyB64 ?: return
-                    o = Crypto.decryptInvite(priv, o) ?: return
+                    val dec = Crypto.decryptInvite(priv, o)
+                    if (dec == null) {
+                        Log.w("EzyLocShare", "Invite decryptInvite failed on $topic")
+                        return
+                    }
+                    o = dec
                 } else if (invitePrivateKeyB64 != null) {
+                    Log.w("EzyLocShare", "Invite rejected unencrypted type=${o.optString("type")} on $topic")
                     return
                 }
                 // Control messages from existing contacts (removed / key-update) must also
@@ -527,20 +543,34 @@ object Engine {
             }
             val parts = topic.split("/")
             if (parts.size == 3 && parts[0] == "devices") {
-                val member = members[parts[1]] ?: return
+                val member = members[parts[1]]
+                if (member == null) {
+                    Log.w("EzyLocShare", "RX for unknown member=${parts[1].take(8)} kind=${parts[2]}")
+                    return
+                }
                 applyMemberMessage(member, parts[2], text)
             }
-        } catch (_: Exception) {
-            // Ignore malformed payloads.
+        } catch (e: Exception) {
+            Log.w("EzyLocShare", "handleMessage error on $topic: ${e.message}")
         }
     }
 
     private fun applyMemberMessage(member: Member, kind: String, text: String) {
         if (text.isBlank()) return
         var o = JSONObject(text)
-        if (!Crypto.isEnvelope(o)) return
-        val key = member.deviceKey ?: return
-        o = Crypto.decryptJson(key, o) ?: return
+        if (!Crypto.isEnvelope(o)) {
+            Log.w("EzyLocShare", "applyMemberMessage non-envelope member=${member.id.take(8)} kind=$kind")
+            return
+        }
+        val key = member.deviceKey ?: run {
+            Log.w("EzyLocShare", "applyMemberMessage missing deviceKey member=${member.id.take(8)}")
+            return
+        }
+        o = Crypto.decryptJson(key, o) ?: run {
+            Log.w("EzyLocShare", "applyMemberMessage decrypt failed member=${member.id.take(8)} kind=$kind")
+            return
+        }
+        Log.d("EzyLocShare", "applyMemberMessage ok member=${member.id.take(8)} kind=$kind ts=${o.optLong("ts", 0L)}")
         member.encrypted = true
         val ts = o.optLong("ts", 0L)
         if (ts <= 0L) return
@@ -584,6 +614,7 @@ object Engine {
     }
 
     fun onLocation(loc: Location) {
+        Log.d("EzyLocShare", "onLocation provider=${loc.provider} lat=${loc.latitude} lng=${loc.longitude} acc=${loc.accuracy}")
         myLocation = loc
         val me = members.getOrPut(memberId) { Member(memberId) }
         me.name = myName
@@ -626,7 +657,9 @@ object Engine {
             )
             lastPublishAt = now
             lastPublishedLoc = Location(loc)
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w("EzyLocShare", "publishLastLocation failed: ${e.message}")
+        }
     }
 
     // ---- Contacts ----
@@ -650,7 +683,13 @@ object Engine {
         // Force a fresh subscription so retained location/presence replay
         // immediately, even if a stale subscribe was recorded earlier.
         subscribedDevices.remove(id)
-        client?.let { if (it.connected) subscribeDevice(it, id) }
+        client?.let {
+            if (it.connected) {
+                subscribeDevice(it, id)
+                publishPresence()
+                publishLastLocation(force = true)
+            }
+        }
         notifyListeners()
     }
 
@@ -767,13 +806,19 @@ object Engine {
         val enc = Crypto.encryptInvite(pub, payload) ?: return false
         val bytes = enc.toString().toByteArray(Charsets.UTF_8)
         if (targetHost == brokerHost && targetPort == brokerPort) {
-            val c = client ?: return false
-            if (!c.connected) return false
-            return try {
-                c.publish("invites/$targetId/$memberId", bytes, qos = 1, retain = true)
-                true
-            } catch (_: Exception) {
-                false
+            val deadline = System.currentTimeMillis() + 8_000L
+            while (System.currentTimeMillis() < deadline) {
+                val c = client
+                if (c != null && c.connected) {
+                    return try {
+                        c.publish("invites/$targetId/$memberId", bytes, qos = 1, retain = true)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                if (!desiredConnected()) break
+                try { Thread.sleep(150) } catch (_: InterruptedException) { break }
             }
         }
         var ok = false

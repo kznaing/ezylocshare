@@ -21,8 +21,8 @@ android {
         applicationId = "app.ezylocshare.android"
         minSdk = 24
         targetSdk = 35
-        versionCode = 35
-        versionName = "2.9.12"
+        versionCode = 36
+        versionName = "2.9.13"
     }
 
     signingConfigs {
