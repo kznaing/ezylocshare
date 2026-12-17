@@ -760,10 +760,10 @@ t("They scan this to add you. This code works one time only — " +
         val sec = (System.currentTimeMillis() - ts) / 1000
         return when {
             sec < 10 -> t("just now", "ယခုလေးတင်")
-            sec < 60 -> t("${sec}sec", "${sec} စက္ကန့်")
-            sec < 3600 -> t("${sec / 60}min", "${sec / 60} မိနစ်")
-            sec < 86400 -> t("${sec / 3600}h", "${sec / 3600} နာရီ")
-            else -> t("${sec / 86400}d", "${sec / 86400} ရက်")
+            sec < 60 -> t("${sec}s ago", "${sec} စက္ကန့်အကြာ")
+            sec < 3600 -> t("${sec / 60}m ago", "${sec / 60} မိနစ်အကြာ")
+            sec < 86400 -> t("${sec / 3600}h ago", "${sec / 3600} နာရီအကြာ")
+            else -> t("${sec / 86400}d ago", "${sec / 86400} ရက်အကြာ")
         }
     }
 
